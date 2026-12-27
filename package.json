@@ -1,0 +1,21 @@
+{
+  "name": "pi-goal",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Minimal durable goal tracking and continuation for pi.",
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./index.js"
+    ]
+  },
+  "scripts": {
+    "check": "node --check index.js",
+    "test": "node --test test/goal.test.mjs",
+    "verify": "npm run check && npm test"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}
