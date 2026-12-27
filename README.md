@@ -23,7 +23,7 @@ Restart Pi and try `/goal Fix the failing parser tests and verify the full suite
 ## Use
 
 ```text
-/goal <task>                 Create a goal from the task and start it
+/goal <text>                 Start a goal or change the active or paused goal
 /goal                        Show the goal and its status
 /goal pause                  Stop automatic continuation
 /goal resume                 Resume a paused or blocked goal
@@ -32,8 +32,7 @@ Restart Pi and try `/goal Fix the failing parser tests and verify the full suite
 ```
 
 An active goal queues one hidden continuation at a time. It continues until the
-agent marks it complete or blocked, or you pause it. When you enter a replacement task, Pi asks for confirmation
-before pausing the existing goal and drafting the new one.
+agent marks it complete or blocked, or you pause it.
 
 Repeated work triggers a corrective note, and a reply that repeats the same
 text is stopped with a note. These guards do not pause the goal. If it keeps

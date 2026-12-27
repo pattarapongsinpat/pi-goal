@@ -262,10 +262,10 @@ test("/goal <task> authors the objective instead of storing the text", async () 
 	assert.match(sent.message.content, /Verification evidence/);
 	assert.match(sent.message.content, /Constraints/);
 	assert.match(sent.message.content, /1500 characters/);
-	assert.match(sent.message.content, /create_goal once with that objective and replace_existing: true/);
+	assert.match(sent.message.content, /create_goal once with that objective/);
+	assert.doesNotMatch(sent.message.content, /replace_existing\s*:\s*true/);
 	// The hidden turn tells the model the user asked, so the create_goal guideline is met.
 	assert.match(sent.message.content, /The user ran \/goal/);
-	assert.match(sent.message.content, /already confirmed replacing it/);
 	assert.match(sent.message.content, /not added scope/);
 	assert.match(sent.message.content, /For other work/);
 	assert.match(sent.message.content, /ask the user one question, in the question format your instructions or skills set/);
@@ -277,78 +277,52 @@ test("/goal <task> authors the objective instead of storing the text", async () 
 	});
 });
 
-test("/goal asks before replacing an active goal", async () => {
+test("/goal steers an active goal and resumes a paused one without confirmation", async () => {
+	for (const paused of [false, true]) {
+		const mock = createMockPi();
+		piGoal(mock.api);
+		const ctx = createCtx();
+		ctx.hasUI = !paused;
+		ctx.ui.confirm = () => assert.fail("Unexpected confirmation");
+		const command = mock.commands.get("goal").handler;
+		const { goal } = (await execute(mock, "create_goal", { objective: "check <parser>" }, ctx)).details;
+		if (paused) await command("pause", ctx);
+		await command("include tests & docs", ctx);
+
+		assert.equal(mock.messages.length, 1);
+		const { message, options } = mock.messages[0];
+		assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
+		assert.equal(message.details.kind, "change");
+		assert.match(message.content, /update_goal.*create_goal/s);
+		assert.match(message.content, /check &lt;parser&gt;.*include tests &amp; docs/s);
+		const current = (await execute(mock, "get_goal", {}, ctx)).details.goal;
+		assert.equal(current.goalId, goal.goalId);
+		assert.equal(current.status, ACTIVE);
+		assert.equal(current.objective, goal.objective);
+	}
+});
+
+test("/goal keeps repeat detection active during a streaming continuation", async () => {
 	const mock = createMockPi();
 	piGoal(mock.api);
-	const ctx = createCtx();
-	await emit(mock, "session_start", { reason: "startup" }, ctx);
-	await execute(mock, "create_goal", { objective: "keep going" }, ctx);
-
-	const questions = [];
-	ctx.ui.confirm = async (title, body) => {
-		questions.push({ title, body });
-		return false;
-	};
-	await mock.commands.get("goal").handler("a brand new objective", ctx);
-	assert.equal(questions.length, 1);
-	assert.match(questions[0].body, /keep going/);
-	assert.match(questions[0].body, /a brand new objective/);
-	assert.equal(mock.messages.length, 0);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
-
-	ctx.ui.confirm = async () => true;
-	await mock.commands.get("goal").handler("a brand new objective", ctx);
-	assert.equal(mock.messages.length, 1);
-
-	// The old goal waits, so a question from the authoring turn is not talked over.
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), PAUSED);
+	const ctx = createCtx(goalBranch());
+	await emit(mock, "session_start", {}, ctx);
 	await emit(mock, "agent_start", {}, ctx);
-	await emit(mock, "agent_end", { messages: [reply(text("Which repo?"))] }, ctx);
-	assert.equal(mock.messages.length, 1);
+	await mock.commands.get("goal").handler("also check the tests", ctx);
+	await streamReply(mock, ctx, "text", repeatText);
+	assert.equal(ctx.aborts, 1);
 });
 
-test("/goal discards replacement approval if the goal changes while confirmation is open", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const ctx = createCtx();
-	await emit(mock, "session_start", { reason: "startup" }, ctx);
-	await execute(mock, "create_goal", { objective: "keep going" }, ctx);
-
-	let approve;
-	ctx.ui.confirm = () => new Promise((resolve) => (approve = resolve));
-	const pending = mock.commands.get("goal").handler("a brand new objective", ctx);
-	assert.equal(typeof approve, "function");
-	await execute(mock, "update_goal", { status: "blocked", reason: "new information" }, ctx);
-	approve(true);
-	await pending;
-
-	assert.equal(mock.messages.length, 0);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), BLOCKED);
-});
-
-test("/goal discards replacement approval after the session branch changes", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	let branch = goalBranch("current branch");
-	const ctx = createCtx();
-	ctx.sessionManager.getBranch = () => branch;
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-
-	let approve;
-	ctx.ui.confirm = () => new Promise((resolve) => (approve = resolve));
-	const pending = mock.commands.get("goal").handler("replacement goal", ctx);
-	assert.equal(typeof approve, "function");
-	const otherGoal = { ...createThreadGoal("other branch"), status: PAUSED };
-	branch = [{ type: "custom", customType: CUSTOM_ENTRY_TYPE, data: setEntry(otherGoal) }];
-	await emit(mock, "session_tree", {}, ctx);
-	const messagesBeforeApproval = mock.messages.length;
-
-	approve(true);
-	await pending;
-
-	assert.equal(mock.messages.length, messagesBeforeApproval);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), PAUSED);
-	assert.match((await execute(mock, "get_goal", {}, ctx)).content[0].text, /other branch/);
+test("/goal starts fresh after a completed or blocked goal", async () => {
+	for (const status of [COMPLETE, BLOCKED]) {
+		const mock = createMockPi();
+		piGoal(mock.api);
+		const ctx = createCtx();
+		await execute(mock, "create_goal", { objective: "old goal" }, ctx);
+		await execute(mock, "update_goal", { status }, ctx);
+		await mock.commands.get("goal").handler("new task", ctx);
+		assert.equal(mock.messages[0].message.details.kind, "author");
+	}
 });
 
 test("create, continue, complete, and clear a goal end to end", async () => {
