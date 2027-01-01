@@ -14,7 +14,7 @@
  * infrastructure.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 
 const CUSTOM_ENTRY_TYPE = "pi-goal";
 // Emitted after every goal row update. pi draws widgets in the order they were
@@ -31,28 +31,6 @@ const ACTIVE = "active";
 const PAUSED = "paused";
 const COMPLETE = "complete";
 const BLOCKED = "blocked";
-const GOAL_TOOL_NAMES = new Set(["get_goal", "create_goal", "update_goal"]);
-// Continuation runs in a row that add no new tool call before the next
-// continuation gets a corrective note.
-const STALE_RUN_LIMIT = 3;
-
-// Notes go inside the continuation prompt, which already says when to call
-// update_goal, so they do not repeat it.
-const LOOP_NOTE =
-	"The last few turns made no new tool calls: they repeated earlier tool calls with the same arguments and results, or only wrote text. Take a different concrete action with tools. Re-running a check after a change is fine; repeating the same reads or commands when nothing changed is not.";
-
-function stuckNote(count) {
-	return `This is reminder ${count}: the last turns still made no new tool calls. Stop. Re-read the objective, then take one specific new action with tools. If you cannot make progress, call update_goal with status "blocked" and a short reason.`;
-}
-
-// Streaming repeat guard: a reply that ends in three adjacent identical copies
-// of a block this long (up to REPEAT_MAX_CHARS) is cut off. Two copies happen in
-// normal output, such as a table divider or repeated log lines.
-const REPEAT_MIN_CHARS = 100;
-const REPEAT_MAX_CHARS = 4000;
-const REPEAT_STRIDE = 50;
-const REPEAT_NOTE =
-	"Your last reply was stopped because it kept repeating the same text. Do not repeat it. Take one specific new action with tools.";
 
 const EMPTY_PARAMS = {
 	type: "object",
@@ -298,31 +276,6 @@ function appendToObjective(current, addition, now = nowSeconds()) {
 }
 
 // ---------------------------------------------------------------------------
-// Streaming repeat detection
-// ---------------------------------------------------------------------------
-
-// True when the text ends in three adjacent identical copies of a block between
-// REPEAT_MIN_CHARS and REPEAT_MAX_CHARS long.
-function endsInRepeat(text) {
-	const n = text.length;
-	const maxW = Math.min(REPEAT_MAX_CHARS, Math.floor(n / 3));
-	for (let w = REPEAT_MIN_CHARS; w <= maxW; w++) {
-		const block = text.slice(n - w);
-		if (text.startsWith(block, n - 2 * w) && text.startsWith(block, n - 3 * w)) return true;
-	}
-	return false;
-}
-
-/** Text of the content block at index, for text and thinking blocks. */
-function blockText(message, index) {
-	const block = message?.content?.[index];
-	if (!block) return null;
-	if (block.type === "text") return block.text ?? "";
-	if (block.type === "thinking") return block.thinking ?? "";
-	return null;
-}
-
-// ---------------------------------------------------------------------------
 // Prompts and formatting
 // ---------------------------------------------------------------------------
 
@@ -347,8 +300,8 @@ function resumePromptNote(blockedReason, directive = "") {
 	return lines.join("\n");
 }
 
-function continuationPrompt(goal, note = null, resumeNote = null) {
-	const lines = [
+function continuationPrompt(goal, resumeNote = null) {
+	return [
 		`<pi_goal_continuation goal_id="${goal.goalId}"${resumeNote ? ' resumed_by_user="true"' : ""}>`,
 		resumeNote ??
 			"Continue working toward the active goal. This turn was sent automatically and the user may not be watching. Do not stop to ask for confirmation; act with tools.",
@@ -365,10 +318,8 @@ function continuationPrompt(goal, note = null, resumeNote = null) {
 		"",
 		"Before you mark the goal complete, verify every requirement against real evidence. Call update_goal with status \"complete\" only when the objective is fully achieved. If the goal cannot be completed, or it needs a decision or input only the user can give, call update_goal with status \"blocked\" and a short reason instead of claiming success.",
 		"Do not mark the goal complete just because you are stopping or because progress was made.",
-	];
-	if (note) lines.push("", note);
-	lines.push("</pi_goal_continuation>");
-	return lines.join("\n");
+		"</pi_goal_continuation>",
+	].join("\n");
 }
 
 function toolResult(goal) {
@@ -404,23 +355,8 @@ export default function piGoal(pi) {
 	// A continuation turn has been sent but has not started yet.
 	let continuationQueued = false;
 	let continuationTimer = null;
-	// The current run began as a continuation. Lasts until agent_settled, because a
-	// retry or recovery in the same run fires agent_start again.
-	let runIsContinuation = false;
-	// Tool call hashes already made for the current goal, for the repeated-work guard.
-	let seenCalls = new Set();
-	// Consecutive continuation runs that added no new tool call.
-	let staleRuns = 0;
-	// Times the repeated-work guard has fired since the counters last reset.
-	let loopFires = 0;
-	// Corrective note carried into the next continuation after the guard fires.
-	let loopNote = null;
 	// Note for the continuation that follows /goal resume; cleared once it is sent.
 	let resumeNote = null;
-	// The streaming repeat guard aborted the current reply.
-	let repeatStopped = false;
-	// Text length at the last streaming repeat check.
-	let checkedLen = 0;
 	// The run ended in an error. pi emits agent_end before an automatic retry, so the
 	// pause waits for agent_settled.
 	let errorPending = false;
@@ -448,16 +384,10 @@ export default function piGoal(pi) {
 		}
 	};
 
-	// Drop any queued continuation and everything the guard knows about this goal.
 	const resetRun = () => {
 		clearTimer();
 		continuationQueued = false;
-		runIsContinuation = false;
 		errorPending = false;
-		seenCalls = new Set();
-		staleRuns = 0;
-		loopFires = 0;
-		loopNote = null;
 		resumeNote = null;
 	};
 
@@ -475,37 +405,6 @@ export default function piGoal(pi) {
 
 	const reload = (ctx) => {
 		goal = reconstructGoal(ctx.sessionManager.getBranch());
-	};
-
-	/**
-	 * Hashes of the non-goal tool calls in these messages. The result is part of the
-	 * hash, so polling a job that changes counts as new.
-	 */
-	const callKeys = (messages) => {
-		const results = new Map();
-		for (const message of messages) {
-			if (message.role === "toolResult") results.set(message.toolCallId, JSON.stringify(message.content ?? null));
-		}
-		const keys = [];
-		for (const message of messages) {
-			if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
-			for (const block of message.content) {
-				if (block.type !== "toolCall" || GOAL_TOOL_NAMES.has(block.name)) continue;
-				keys.push(
-					createHash("sha1")
-						.update(`${block.name}\n${JSON.stringify(block.arguments ?? {})}\n${results.get(block.id) ?? "null"}`)
-						.digest("hex"),
-				);
-			}
-		}
-		return keys;
-	};
-
-	/** Counts one guard fire, tells the user, and returns the note for the model. */
-	const fireGuard = (ctx, firstNote) => {
-		loopFires += 1;
-		ctx.ui.notify(`Goal loop guard: sent reminder ${loopFires}. The goal keeps running.`, "warning");
-		return loopFires >= 2 ? stuckNote(loopFires) : firstNote;
 	};
 
 	// Session opened or branch changed: the goal is replayed from the new branch.
@@ -540,13 +439,12 @@ export default function piGoal(pi) {
 		pi.sendMessage(
 			{
 				customType: CUSTOM_ENTRY_TYPE,
-				content: continuationPrompt(goal, loopNote, resumeNote),
+				content: continuationPrompt(goal, resumeNote),
 				display: false,
 				details: { kind: "continuation", goalId: goal.goalId },
 			},
 			{ triggerTurn: true, deliverAs: "followUp" },
 		);
-		loopNote = null;
 		resumeNote = null;
 	};
 
@@ -712,72 +610,28 @@ export default function piGoal(pi) {
 
 	pi.on("agent_start", () => {
 		clearTimer();
-		if (continuationQueued) runIsContinuation = true;
 		continuationQueued = false;
-		repeatStopped = false;
-		checkedLen = 0;
-	});
-
-	pi.on("message_update", (event, ctx) => {
-		if (goal?.status !== ACTIVE || !runIsContinuation || repeatStopped) return;
-		const stream = event.assistantMessageEvent;
-		if (stream?.type !== "text_delta" && stream?.type !== "thinking_delta") return;
-		const text = blockText(event.message, stream.contentIndex);
-		if (text === null) return;
-		if (text.length < checkedLen) checkedLen = 0;
-		if (text.length < checkedLen + REPEAT_STRIDE) return;
-		checkedLen = text.length;
-		if (!endsInRepeat(text)) return;
-		repeatStopped = true;
-		ctx.abort();
 	});
 
 	pi.on("agent_end", (event, ctx) => {
 		clearTimer();
 		continuationQueued = false;
 		errorPending = false;
-		const guardStopped = repeatStopped;
-		repeatStopped = false;
 		if (goal?.status !== ACTIVE) return;
 		const lastAssistant = event.messages.findLast((message) => message.role === "assistant");
-		if (!guardStopped && lastAssistant?.stopReason === "aborted") {
+		if (lastAssistant?.stopReason === "aborted") {
 			pauseGoal("interrupted", ctx);
 			return;
 		}
-		if (!guardStopped && lastAssistant?.stopReason === "error") {
+		if (lastAssistant?.stopReason === "error") {
 			errorPending = true;
 			return;
-		}
-		const keys = callKeys(event.messages);
-		const hasNewCall = keys.some((key) => !seenCalls.has(key));
-		for (const key of keys) seenCalls.add(key);
-		// A continuation run that adds no new tool call is looping even though it is
-		// not idle. Give the next continuation a corrective note and keep the same goal.
-		// Nothing here pauses the goal. Other runs without user input, such as a
-		// background job's notification, leave the counters alone.
-		if (guardStopped) {
-			if (hasNewCall) loopFires = 0;
-			staleRuns = 0;
-			loopNote = fireGuard(ctx, REPEAT_NOTE);
-		} else if (event.messages.some((message) => message.role === "user")) {
-			staleRuns = 0;
-			loopFires = 0;
-			loopNote = null;
-		} else if (runIsContinuation) {
-			if (hasNewCall) {
-				staleRuns = 0;
-				loopFires = 0;
-			} else if (++staleRuns >= STALE_RUN_LIMIT) {
-				staleRuns = 0;
-				loopNote = fireGuard(ctx, LOOP_NOTE);
-			}
 		}
 		maybeContinue(ctx);
 	});
 
 	// Fires once no automatic retry, compaction, or queued turn will follow.
 	pi.on("agent_settled", (_event, ctx) => {
-		runIsContinuation = false;
 		if (!errorPending) return;
 		errorPending = false;
 		if (goal?.status === ACTIVE) pauseGoal("assistant error", ctx);
@@ -797,5 +651,4 @@ export const __test = {
 	reconstructGoal,
 	setEntry,
 	clearEntry,
-	endsInRepeat,
 };

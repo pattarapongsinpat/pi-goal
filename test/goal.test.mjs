@@ -17,7 +17,6 @@ const {
 	reconstructGoal,
 	setEntry,
 	clearEntry,
-	endsInRepeat,
 } = __test;
 
 // ---------------------------------------------------------------------------
@@ -302,17 +301,6 @@ test("/goal steers an active goal and resumes a paused one without confirmation"
 	}
 });
 
-test("/goal keeps repeat detection active during a streaming continuation", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const ctx = createCtx(goalBranch());
-	await emit(mock, "session_start", {}, ctx);
-	await emit(mock, "agent_start", {}, ctx);
-	await mock.commands.get("goal").handler("also check the tests", ctx);
-	await streamReply(mock, ctx, "text", repeatText);
-	assert.equal(ctx.aborts, 1);
-});
-
 test("/goal starts fresh after a completed or blocked goal", async () => {
 	for (const status of [COMPLETE, BLOCKED]) {
 		const mock = createMockPi();
@@ -492,22 +480,29 @@ test("session_compact does not continue a paused goal", async () => {
 	assert.equal(mock.messages.length, 0);
 });
 
-test("a continuation run that adds no new call stays active", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const ctx = createCtx();
-	await execute(mock, "create_goal", { objective: "work" }, ctx);
-
-	// First run is productive and queues a continuation.
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(mock, "agent_end", { messages: [toolCall("read", { path: "a.js" })] }, ctx);
-	assert.equal(mock.messages.length, 1);
-
-	// The continuation replies with text and uses no tools: stale, not paused.
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(mock, "agent_end", { messages: [reply(text("thinking out loud"))] }, ctx);
+test("repeated tool calls and text-only turns keep the ordinary continuation", async () => {
+	const { mock, ctx } = await activeGoal();
+	const prompt = mock.messages[0].message.content;
+	for (const message of [toolCall("read", { path: "a.js" }), reply(text("still working"))]) {
+		for (let i = 0; i < 4; i++) {
+			const sent = mock.messages.length;
+			await emit(mock, "agent_start", {}, ctx);
+			await emit(mock, "agent_end", { messages: [message] }, ctx);
+			assert.equal(mock.messages.length, sent + 1);
+			assert.equal(mock.messages.at(-1).message.content, prompt);
+		}
+	}
+	assert.deepEqual(ctx.notes, []);
 	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
-	assert.equal(mock.messages.length, 2);
+});
+
+test("repeated text and thinking stream without interruption", async () => {
+	for (const type of ["text", "thinking"]) {
+		const { mock, ctx } = await activeGoal();
+		await emit(mock, "agent_start", {}, ctx);
+		await streamReply(mock, ctx, type, "wait ".repeat(100));
+		assert.equal(ctx.aborts, 0);
+	}
 });
 
 test("a busy runtime defers the continuation until it becomes idle", async () => {
@@ -600,125 +595,17 @@ async function streamReply(mock, ctx, type, value, step = 25) {
 	}
 }
 
-async function guardStop(mock, ctx, type, value) {
-	await emit(mock, "agent_start", {}, ctx);
-	await streamReply(mock, ctx, type, value);
-	await emit(
-		mock,
-		"agent_end",
-		{ messages: [{ role: "assistant", stopReason: "aborted", content: [{ type, [type === "text" ? "text" : "thinking"]: value }] }] },
-		ctx,
-	);
-}
-
-test("repeated continuation runs get a corrective note and keep going", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const ctx = createCtx(goalBranch());
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-
-	// The first run introduces the call; the next three repeat it.
-	for (let i = 0; i < 4; i++) {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: [toolCall("read", { path: "a.js" })] }, ctx);
-	}
-	assert.match(mock.messages.at(-1).message.content, /no new tool calls/);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
-});
-
-test("a new tool call resets the repeated-work counter", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const ctx = createCtx(goalBranch());
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	const run = async (name, args) => {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: [toolCall(name, args)] }, ctx);
-	};
-	await run("read", { path: "a.js" });
-	await run("read", { path: "a.js" });
-	await run("read", { path: "b.js" });
-	await run("read", { path: "a.js" });
-	await run("read", { path: "a.js" });
-	assert.doesNotMatch(mock.messages.at(-1).message.content, /no new tool calls/);
-});
-
-test("repeated fires send a stronger note", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const ctx = createCtx(goalBranch());
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	const runText = async (value) => {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: [reply(text(value))] }, ctx);
-	};
-	await runText("one");
-	await runText("two");
-	await runText("three");
-	assert.match(mock.messages.at(-1).message.content, /no new tool calls/);
-	assert.doesNotMatch(mock.messages.at(-1).message.content, /reminder 2/);
-	await runText("four");
-	await runText("five");
-	await runText("six");
-	assert.match(mock.messages.at(-1).message.content, /reminder 2/);
-	assert.match(mock.messages.at(-1).message.content, /If you cannot make progress, call update_goal with status "blocked"/);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
-});
-
 test("the continuation prompt runs unattended and states the end rule once", async () => {
 	const mock = createMockPi();
 	piGoal(mock.api);
 	const ctx = createCtx(goalBranch());
 	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	for (const value of ["one", "two", "three"]) {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: [reply(text(value))] }, ctx);
-	}
 	const content = mock.messages.at(-1).message.content;
-	assert.match(content, /no new tool calls/);
 	assert.match(content, /sent automatically/);
 	assert.match(content, /Do not stop to ask for confirmation/);
 	assert.match(content, /Before you mark the goal complete/);
 	assert.match(content, /needs a decision or input only the user can give/);
 	assert.equal(content.match(/status "complete"/g).length, 1);
-});
-
-test("a compaction does not reset the stale counter", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const active = createThreadGoal("keep going");
-	const ctx = createCtx([{ type: "custom", customType: CUSTOM_ENTRY_TYPE, data: setEntry(active) }]);
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	const runText = async (value) => {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: [reply(text(value))] }, ctx);
-	};
-	await runText("one");
-	await runText("two");
-	// An auto-compaction must not wipe the count.
-	await emit(mock, "session_compact", { reason: "threshold", willRetry: false }, ctx);
-	await runText("three");
-	assert.match(mock.messages.at(-1).message.content, /no new tool calls/);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
-});
-
-test("resume resets the stale counter", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const active = createThreadGoal("keep going");
-	const ctx = createCtx([{ type: "custom", customType: CUSTOM_ENTRY_TYPE, data: setEntry(active) }]);
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	const runText = async (value) => {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: [reply(text(value))] }, ctx);
-	};
-	await runText("one");
-	await runText("two");
-	await mock.commands.get("goal").handler("pause", ctx);
-	await mock.commands.get("goal").handler("resume", ctx);
-	await runText("three");
-	assert.doesNotMatch(mock.messages.at(-1).message.content, /no new tool calls/);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
 });
 
 test("resume tells the agent the user resumed, once", async () => {
@@ -770,382 +657,6 @@ test("a resumed blocked goal carries the blocked reason", async () => {
 	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
 });
 
-test("text-only continuation runs get a corrective note", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const ctx = createCtx(goalBranch());
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	const runText = async (value) => {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: [reply(text(value))] }, ctx);
-	};
-	await runText("first thoughts");
-	await runText("second, different thoughts");
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
-	assert.doesNotMatch(mock.messages.at(-1).message.content, /no new tool calls/);
-
-	await runText("a third, again different");
-	assert.match(mock.messages.at(-1).message.content, /no new tool calls/);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
-});
-
-test("a goal tool with text is stale, not paused", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const ctx = createCtx(goalBranch());
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(
-		mock,
-		"agent_end",
-		{ messages: [reply({ type: "toolCall", name: "get_goal", arguments: {} }, text("still thinking"))] },
-		ctx,
-	);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
-	assert.equal(mock.messages.length, 2);
-});
-
-test("thinking-only continuation runs count as stale", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const ctx = createCtx(goalBranch());
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(mock, "agent_end", { messages: [reply({ type: "thinking", thinking: "reasoning..." })] }, ctx);
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(mock, "agent_end", { messages: [reply({ type: "thinking", thinking: "", redacted: true })] }, ctx);
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(
-		mock,
-		"agent_end",
-		{
-			messages: [
-				{ role: "assistant", stopReason: "length", content: [{ type: "thinking", thinking: "more reasoning..." }] },
-			],
-		},
-		ctx,
-	);
-	assert.match(mock.messages.at(-1).message.content, /no new tool calls/);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
-});
-
-test("a continuation run with blank output is stale too", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const ctx = createCtx(goalBranch());
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	const runBlank = async () => {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: [reply(text("   "), { type: "thinking", thinking: "" })] }, ctx);
-	};
-	await runBlank();
-	await runBlank();
-	await runBlank();
-	assert.match(mock.messages.at(-1).message.content, /no new tool calls/);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
-});
-
-test("a new tool call resets the counter around text", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const ctx = createCtx(goalBranch());
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	const runWork = async (name, args, value) => {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: [reply({ type: "toolCall", name, arguments: args }, text(value))] }, ctx);
-	};
-	await runWork("read", { path: "a.js" }, "one");
-	await runWork("read", { path: "a.js" }, "two");
-	await runWork("read", { path: "b.js" }, "three");
-	await runWork("read", { path: "a.js" }, "four");
-	await runWork("read", { path: "a.js" }, "five");
-	assert.doesNotMatch(mock.messages.at(-1).message.content, /no new tool calls/);
-});
-
-test("a user message resets the repeated-work counter", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const ctx = createCtx(goalBranch());
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	const runText = async (value) => {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: [reply(text(value))] }, ctx);
-	};
-	await runText("one");
-	await runText("two");
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(mock, "agent_end", { messages: [{ role: "user", content: "skip docs" }, reply(text("ok"))] }, ctx);
-	await runText("three");
-	await runText("four");
-	assert.doesNotMatch(mock.messages.at(-1).message.content, /no new tool calls/);
-});
-
-test("a busy runtime carries the note to the deferred continuation", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const active = createThreadGoal("keep going");
-	const ctx = createCtx([{ type: "custom", customType: CUSTOM_ENTRY_TYPE, data: setEntry(active) }]);
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	const runText = async (value) => {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: [reply(text(value))] }, ctx);
-	};
-	await runText("one");
-	await runText("two");
-
-	// The third stale run fires while the runtime is busy: the note waits.
-	ctx.isIdle = () => false;
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(mock, "agent_end", { messages: [reply(text("three"))] }, ctx);
-	assert.doesNotMatch(mock.messages.at(-1).message.content, /no new tool calls/);
-
-	ctx.isIdle = () => true;
-	await sleep(1500);
-	assert.match(mock.messages.at(-1).message.content, /no new tool calls/);
-});
-
-test("a note does not leak to a replaced goal", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const active = createThreadGoal("keep going");
-	const ctx = createCtx([{ type: "custom", customType: CUSTOM_ENTRY_TYPE, data: setEntry(active) }]);
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	const runText = async (value) => {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: [reply(text(value))] }, ctx);
-	};
-	await runText("one");
-	await runText("two");
-
-	// Fire the guard, then replace the goal before the note is sent.
-	ctx.isIdle = () => false;
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(mock, "agent_end", { messages: [reply(text("three"))] }, ctx);
-	await execute(mock, "create_goal", { objective: "a brand new objective", replace_existing: true }, ctx);
-	await emit(mock, "agent_end", { messages: [assistant()] }, ctx);
-
-	ctx.isIdle = () => true;
-	await sleep(1500);
-	assert.doesNotMatch(mock.messages.at(-1).message.content, /no new tool calls/);
-	assert.match(mock.messages.at(-1).message.content, /a brand new objective/);
-});
-
-test("a user run clears a pending note", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const active = createThreadGoal("keep going");
-	const ctx = createCtx([{ type: "custom", customType: CUSTOM_ENTRY_TYPE, data: setEntry(active) }]);
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	const runText = async (value) => {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: [reply(text(value))] }, ctx);
-	};
-	await runText("one");
-	await runText("two");
-
-	// Fire the guard while the runtime is busy, so the note waits.
-	ctx.isIdle = () => false;
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(mock, "agent_end", { messages: [reply(text("three"))] }, ctx);
-
-	// A user run supersedes the note.
-	await emit(mock, "input", { text: "try the other file", source: "interactive" }, ctx);
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(
-		mock,
-		"agent_end",
-		{ messages: [{ role: "user", content: "try the other file" }, reply(text("ok"))] },
-		ctx,
-	);
-
-	ctx.isIdle = () => true;
-	await sleep(1500);
-	assert.doesNotMatch(mock.messages.at(-1).message.content, /no new tool calls/);
-});
-
-test("a new call resets the escalation", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const ctx = createCtx(goalBranch());
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	const runText = async (value) => {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: [reply(text(value))] }, ctx);
-	};
-	await runText("one");
-	await runText("two");
-	await runText("three");
-	assert.match(mock.messages.at(-1).message.content, /no new tool calls/);
-	assert.doesNotMatch(mock.messages.at(-1).message.content, /reminder 2/);
-
-	// A new tool call resets the escalation.
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(mock, "agent_end", { messages: [toolCall("read", { path: "a.js" })] }, ctx);
-	await runText("four");
-	await runText("five");
-	await runText("six");
-	assert.match(mock.messages.at(-1).message.content, /no new tool calls/);
-	assert.doesNotMatch(mock.messages.at(-1).message.content, /reminder 2/);
-});
-
-test("a create_goal replacement does not get the old note", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const active = createThreadGoal("keep going");
-	const ctx = createCtx([{ type: "custom", customType: CUSTOM_ENTRY_TYPE, data: setEntry(active) }]);
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	const runText = async (value) => {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: [reply(text(value))] }, ctx);
-	};
-	await runText("one");
-	await runText("two");
-
-	ctx.isIdle = () => false;
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(mock, "agent_end", { messages: [reply(text("three"))] }, ctx);
-	await execute(mock, "create_goal", { objective: "a brand new objective", replace_existing: true }, ctx);
-	await emit(mock, "agent_end", { messages: [assistant()] }, ctx);
-
-	ctx.isIdle = () => true;
-	await sleep(1500);
-	assert.doesNotMatch(mock.messages.at(-1).message.content, /no new tool calls/);
-	assert.match(mock.messages.at(-1).message.content, /a brand new objective/);
-});
-
-const repeatText = "wait ".repeat(100);
-
-test("endsInRepeat needs three copies and ignores short blocks", () => {
-	assert.equal(endsInRepeat("wait ".repeat(60)), true);
-	assert.equal(endsInRepeat("wait ".repeat(59)), false);
-	assert.equal(endsInRepeat("x".repeat(300)), true);
-	assert.equal(endsInRepeat("x".repeat(299)), false);
-	const line = `${"a log line that happens to be long enough to count as a block, ".repeat(2)}\n`;
-	assert.equal(endsInRepeat(`start ${line}${line}`), false);
-	assert.equal(endsInRepeat(`start ${line}${line}${line}`), true);
-	assert.equal(endsInRepeat("A".repeat(1500) + "A".repeat(1500)), true);
-	assert.equal(
-		endsInRepeat(Array.from({ length: 200 }, (_, i) => `line ${i}\n`).join("")),
-		false,
-	);
-});
-
-test("a repeating text reply is cut off and the goal continues", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const active = createThreadGoal("keep going");
-	const ctx = createCtx([{ type: "custom", customType: CUSTOM_ENTRY_TYPE, data: setEntry(active) }]);
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-
-	await guardStop(mock, ctx, "text", repeatText);
-	assert.equal(ctx.aborts, 1);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
-	assert.match(mock.messages.at(-1).message.content, /kept repeating the same text/);
-});
-
-test("a repeating thinking block is cut off", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const active = createThreadGoal("keep going");
-	const ctx = createCtx([{ type: "custom", customType: CUSTOM_ENTRY_TYPE, data: setEntry(active) }]);
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-
-	await guardStop(mock, ctx, "thinking", repeatText);
-	assert.equal(ctx.aborts, 1);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
-});
-
-test("deltas after a repeat stop do not abort again", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const active = createThreadGoal("keep going");
-	const ctx = createCtx([{ type: "custom", customType: CUSTOM_ENTRY_TYPE, data: setEntry(active) }]);
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	await emit(mock, "agent_start", {}, ctx);
-	await streamReply(mock, ctx, "text", repeatText);
-	assert.equal(ctx.aborts, 1);
-	await streamReply(mock, ctx, "text", `${repeatText}wait `);
-	assert.equal(ctx.aborts, 1);
-});
-
-test("a guard stop does not leak into the next run", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const active = createThreadGoal("keep going");
-	const ctx = createCtx([{ type: "custom", customType: CUSTOM_ENTRY_TYPE, data: setEntry(active) }]);
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-
-	await guardStop(mock, ctx, "text", repeatText);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
-
-	// A plain abort in the next run still pauses.
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(mock, "agent_end", { messages: [assistant("aborted")] }, ctx);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), PAUSED);
-});
-
-test("two guard stops escalate the note", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const active = createThreadGoal("keep going");
-	const ctx = createCtx([{ type: "custom", customType: CUSTOM_ENTRY_TYPE, data: setEntry(active) }]);
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-
-	await guardStop(mock, ctx, "text", repeatText);
-	assert.doesNotMatch(mock.messages.at(-1).message.content, /reminder 2/);
-	await guardStop(mock, ctx, "text", repeatText);
-	assert.match(mock.messages.at(-1).message.content, /reminder 2/);
-});
-
-test("the streaming check is skipped outside an active goal continuation", async () => {
-	// No goal.
-	let mock = createMockPi();
-	piGoal(mock.api);
-	let ctx = createCtx();
-	await emit(mock, "session_start", { reason: "startup" }, ctx);
-	await emit(mock, "agent_start", {}, ctx);
-	await streamReply(mock, ctx, "text", repeatText);
-	assert.equal(ctx.aborts, 0);
-
-	// A paused goal.
-	mock = createMockPi();
-	piGoal(mock.api);
-	const paused = { ...createThreadGoal("keep going"), status: PAUSED };
-	ctx = createCtx([{ type: "custom", customType: CUSTOM_ENTRY_TYPE, data: setEntry(paused) }]);
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-	await emit(mock, "agent_start", {}, ctx);
-	await streamReply(mock, ctx, "text", repeatText);
-	assert.equal(ctx.aborts, 0);
-
-	// A user run while a goal is active, with no queued continuation.
-	mock = createMockPi();
-	piGoal(mock.api);
-	ctx = createCtx();
-	await execute(mock, "create_goal", { objective: "keep going" }, ctx);
-	await emit(mock, "agent_start", {}, ctx);
-	await streamReply(mock, ctx, "text", repeatText);
-	assert.equal(ctx.aborts, 0);
-});
-
-test("a guard stop where the reply ends cleanly still continues", async () => {
-	const mock = createMockPi();
-	piGoal(mock.api);
-	const active = createThreadGoal("keep going");
-	const ctx = createCtx([{ type: "custom", customType: CUSTOM_ENTRY_TYPE, data: setEntry(active) }]);
-	await emit(mock, "session_start", { reason: "resume" }, ctx);
-
-	await emit(mock, "agent_start", {}, ctx);
-	await streamReply(mock, ctx, "text", repeatText);
-	await emit(
-		mock,
-		"agent_end",
-		{ messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: repeatText }] }] },
-		ctx,
-	);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
-	assert.match(mock.messages.at(-1).message.content, /kept repeating the same text/);
-});
-
 function jobs(mock, source, count) {
 	for (const handler of mock.busHandlers.get("pi-background:jobs") ?? []) handler({ source, count });
 }
@@ -1158,77 +669,10 @@ async function activeGoal() {
 	return { mock, ctx };
 }
 
-async function staleRun(mock, ctx) {
+async function textOnlyRun(mock, ctx) {
 	await emit(mock, "agent_start", {}, ctx);
 	await emit(mock, "agent_end", { messages: [reply(text("hm"))] }, ctx);
 }
-
-test("the guard never pauses the goal and tells the user when it fires", async () => {
-	const { mock, ctx } = await activeGoal();
-	for (let i = 0; i < 60; i++) await staleRun(mock, ctx);
-	assert.equal(goalStatus(await execute(mock, "get_goal", {}, ctx)), ACTIVE);
-	assert.equal(mock.messages.length, 61);
-	assert.match(mock.messages.at(-1).message.content, /reminder 20/);
-	assert.equal(ctx.notes.filter((note) => /loop guard/.test(note.message)).length, 20);
-});
-
-test("a retry inside a run keeps the stale count", async () => {
-	const { mock, ctx } = await activeGoal();
-	await staleRun(mock, ctx);
-	await staleRun(mock, ctx);
-
-	// pi retries in the same run: a second agent_start with nothing queued, no agent_settled.
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(mock, "agent_end", { messages: [assistant("error")] }, ctx);
-	await staleRun(mock, ctx);
-	assert.match(mock.messages.at(-1).message.content, /no new tool calls/);
-});
-
-test("the streaming check stays on in a retried run", async () => {
-	const { mock, ctx } = await activeGoal();
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(mock, "agent_end", { messages: [assistant("error")] }, ctx);
-	await emit(mock, "agent_start", {}, ctx);
-	await streamReply(mock, ctx, "text", repeatText);
-	assert.equal(ctx.aborts, 1);
-});
-
-test("a run started by a background result leaves the stale count", async () => {
-	const { mock, ctx } = await activeGoal();
-	await staleRun(mock, ctx);
-	await emit(mock, "agent_settled", {}, ctx);
-
-	// A result starts a run before the timer sends the next continuation.
-	ctx.isIdle = () => false;
-	await staleRun(mock, ctx);
-	await emit(mock, "agent_settled", {}, ctx);
-	await emit(mock, "agent_start", {}, ctx);
-	await emit(mock, "agent_end", { messages: [{ role: "custom", content: "job done" }, reply(text("ok"))] }, ctx);
-	await emit(mock, "agent_settled", {}, ctx);
-	ctx.isIdle = () => true;
-	await sleep(600);
-
-	await staleRun(mock, ctx);
-	assert.match(mock.messages.at(-1).message.content, /no new tool calls/);
-});
-
-test("a repeated call whose result changed counts as new", async () => {
-	const { mock, ctx } = await activeGoal();
-	const poll = (output) => [
-		{ role: "assistant", stopReason: "stop", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "status" } }] },
-		{ role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: output }] },
-	];
-	for (let i = 0; i < 8; i++) {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: poll(`step ${i}`) }, ctx);
-	}
-	assert.doesNotMatch(mock.messages.at(-1).message.content, /no new tool calls/);
-	for (let i = 0; i < 3; i++) {
-		await emit(mock, "agent_start", {}, ctx);
-		await emit(mock, "agent_end", { messages: poll("step 7") }, ctx);
-	}
-	assert.match(mock.messages.at(-1).message.content, /no new tool calls/);
-});
 
 test("continuations wait for background jobs and resume when they end", async () => {
 	const { mock, ctx } = await activeGoal();
@@ -1236,9 +680,9 @@ test("continuations wait for background jobs and resume when they end", async ()
 	jobs(mock, "extension-b", 1);
 	assert.match(ctx.ui.widgets.at(-1).lines[0], /waiting for background jobs/);
 
-	await staleRun(mock, ctx);
+	await textOnlyRun(mock, ctx);
 	const sent = mock.messages.length;
-	await staleRun(mock, ctx);
+	await textOnlyRun(mock, ctx);
 	await sleep(700);
 	assert.equal(mock.messages.length, sent);
 

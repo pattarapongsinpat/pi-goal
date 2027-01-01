@@ -34,9 +34,8 @@ Restart Pi and try `/goal Fix the failing parser tests and verify the full suite
 An active goal queues one hidden continuation at a time. It continues until the
 agent marks it complete or blocked, or you pause it.
 
-Repeated work triggers a corrective note, and a reply that repeats the same
-text is stopped with a note. These guards do not pause the goal. If it keeps
-making no progress, run `/goal pause` to stop future continuation calls.
+If the agent keeps repeating work, use `/goal pause` to stop future continuation
+calls.
 
 ## Model usage and background work
 
